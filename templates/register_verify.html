@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Confirm your phone number</h1>
+<p>Enter the six-digit code we texted you. Your account will be created after you confirm it. The code expires in 10 minutes.</p>
+{% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token(request) }}">
+  <label for="verification-code">Verification code</label>
+  <input id="verification-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus>
+  <button class="btn" type="submit">Confirm and Create Account</button>
+</form>
+<p>Need another code or a different phone number? <a href="/register">Start again</a>. Wait at least one minute between requests.</p>
+{% endblock %}

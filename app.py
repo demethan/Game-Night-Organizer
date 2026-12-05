@@ -3391,64 +3391,121 @@ def register_form(request: Request):
     return templates.TemplateResponse("register.html", {"request": request, "error": None})
 
 
+def registration_db():
+    conn = get_db()
+    conn.execute("""CREATE TABLE IF NOT EXISTS registration_pending (
+        token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT NOT NULL,
+        name TEXT NOT NULL, phone TEXT NOT NULL, code_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+    )""")
+    conn.commit()
+    return conn
+
+
+def registration_error(request, message, status=400):
+    return templates.TemplateResponse(request=request, name="register.html",
+        context={"request": request, "error": message}, status_code=status)
+
+
 @app.post("/register", response_class=HTMLResponse)
-def register(
-    request: Request,
-    email: str = Form(...),
-    password: str = Form(...),
-    name: str = Form(...),
-    private_use_agreement: str = Form(None),
-    csrf_token: str = Form(...),
-):
+def register(request: Request, email: str = Form(...), password: str = Form(...),
+             name: str = Form(...), phone: str = Form(...),
+             private_use_agreement: str = Form(None), csrf_token: str = Form(...)):
     if not verify_csrf(request, csrf_token):
         return PlainTextResponse("Bad CSRF token", status_code=400)
     if str(private_use_agreement or "").strip().lower() not in {"1", "true", "on", "yes"}:
-        return templates.TemplateResponse(
-            "register.html",
-            {"request": request, "error": "You must accept the private, non-commercial use requirements."},
-            status_code=400,
-        )
-    if len(password) < 8 or len(password) > 128:
-        return templates.TemplateResponse(
-            "register.html",
-            {"request": request, "error": "Password must be at least 8 characters."},
-            status_code=400,
-        )
+        return registration_error(request, "You must accept the private, non-commercial use requirements.")
+    if not 8 <= len(password) <= 128:
+        return registration_error(request, "Password must be between 8 and 128 characters.")
     try:
         cleaned_name = clean_text(name, 50)
         cleaned_email = clean_text(email.lower().strip(), 254)
+        cleaned_phone = normalize_phone_10(phone)
+        if not cleaned_name or not CO_ORG_EMAIL_RE.fullmatch(cleaned_email) or not cleaned_phone:
+            raise ValueError()
     except ValueError:
-        return templates.TemplateResponse(
-            "register.html",
-            {"request": request, "error": "Invalid name or email."},
-            status_code=400,
-        )
-
-    password_hash = pwd_context.hash(password)
-    conn = get_db()
-    cur = conn.cursor()
+        return registration_error(request, "Enter a valid name, email, and Canadian or US phone number.")
+    conn = registration_db()
     try:
-        accepted_at = datetime.utcnow().isoformat()
-        cur.execute(
-            """
-            INSERT INTO users (
-                email, password_hash, name, created_at, is_admin, is_disabled,
-                use_policy_accepted_at, use_policy_version
-            )
-            VALUES (?, ?, ?, ?, 0, 0, ?, ?)
-            """,
-            (cleaned_email, password_hash, cleaned_name, accepted_at, accepted_at, USE_POLICY_VERSION),
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        now = _utc_now_iso()
+        conn.execute("DELETE FROM registration_pending WHERE expires_at < ?", (now,))
+        conn.execute("DELETE FROM rate_limit_hits WHERE endpoint LIKE 'registration:%' AND created_at < ?", (_utc_minus_minutes_iso(1440),))
+        if conn.execute("SELECT 1 FROM users WHERE email = ?", (cleaned_email,)).fetchone():
+            return registration_error(request, "Email already registered.")
+        if phone_is_sms_opted_out(conn, cleaned_phone):
+            return registration_error(request, "This phone number has opted out of text messages.")
+        ip = rate_limit_client_ip(request)
+        for key, value, limit, minutes in [("registration:phone", cleaned_phone, 5, 1440), ("registration:ip", ip, 20, 1440), ("registration:phone", cleaned_phone, 1, 1)]:
+            n = conn.execute("SELECT COUNT(*) FROM rate_limit_hits WHERE endpoint=? AND ip=? AND created_at>=?", (key, value, _utc_minus_minutes_iso(minutes))).fetchone()[0]
+            if n >= limit:
+                return registration_error(request, "Too many verification requests. Please try again later.", 429)
+        token = secrets.token_urlsafe(32)
+        code = generate_phone_verification_code()
+        password_hash = pwd_context.hash(password)
+        previous = request.session.get("registration_token", "")
+        conn.execute("DELETE FROM registration_pending WHERE token_hash=?", (trusted_device_token_hash(previous),))
+        conn.execute("INSERT INTO registration_pending (token_hash,email,password_hash,name,phone,code_hash,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)",
+            (trusted_device_token_hash(token), cleaned_email, password_hash, cleaned_name, cleaned_phone, otp_code_hash(code), now, _utc_in_minutes_iso(10)))
+        for key, value in [("registration:phone", cleaned_phone), ("registration:ip", ip)]:
+            conn.execute("INSERT INTO rate_limit_hits (endpoint,ip,created_at) VALUES (?,?,?)", (key,value,now))
         conn.commit()
-    except sqlite3.IntegrityError:
+        ok, detail = send_logicv_sms(phone_10_to_e164(cleaned_phone), f"Your Game Night Organizer account creation code is {code}. It expires in 10 minutes. If you did not request this, ignore this message.")
+        # Never store provider responses that might echo the verification code.
+        record_sms_outbound(conn, None, cleaned_phone, "registration_verify", "Account creation verification", ok, "Provider accepted" if ok else "Provider rejected or unavailable")
+        if not ok:
+            conn.execute("DELETE FROM registration_pending WHERE token_hash=?", (trusted_device_token_hash(token),))
+            conn.commit()
+            return registration_error(request, "We could not send your code. Please try again shortly.", 503)
+        conn.commit()
+        request.session["registration_token"] = token
+        return RedirectResponse(url="/register/verify", status_code=303)
+    finally:
         conn.close()
-        return templates.TemplateResponse(
-            "register.html",
-            {"request": request, "error": "Email already registered."},
-            status_code=400,
-        )
-    conn.close()
-    return RedirectResponse(url="/login", status_code=302)
+
+
+@app.get("/register/verify", response_class=HTMLResponse)
+def registration_verify_form(request: Request):
+    if not request.session.get("registration_token"):
+        return RedirectResponse(url="/register", status_code=303)
+    return templates.TemplateResponse(request=request, name="register_verify.html", context={"request": request, "error": None})
+
+
+@app.post("/register/verify", response_class=HTMLResponse)
+def registration_verify(request: Request, code: str = Form(...), csrf_token: str = Form(...)):
+    if not verify_csrf(request, csrf_token):
+        return PlainTextResponse("Bad CSRF token", status_code=400)
+    token_hash = trusted_device_token_hash(request.session.get("registration_token", ""))
+    conn = registration_db()
+    error = "Your code expired. Please start registration again."
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM registration_pending WHERE token_hash=?", (token_hash,)).fetchone()
+        if row and row["expires_at"] >= _utc_now_iso() and row["attempts"] < 5:
+            if otp_code_matches(row["code_hash"], code):
+                now = _utc_now_iso()
+                try:
+                    conn.execute("""INSERT INTO users (email,password_hash,name,created_at,is_admin,is_disabled,phone,phone_verified_at,use_policy_accepted_at,use_policy_version)
+                        VALUES (?,?,?,?,0,0,?,?,?,?)""", (row["email"],row["password_hash"],row["name"],now,row["phone"],now,now,USE_POLICY_VERSION))
+                except sqlite3.IntegrityError:
+                    error = "Email already registered. Please log in."
+                else:
+                    conn.execute("DELETE FROM registration_pending WHERE token_hash=?", (token_hash,))
+                    conn.commit()
+                    request.session.pop("registration_token", None)
+                    return RedirectResponse(url="/login", status_code=303)
+            else:
+                conn.execute("UPDATE registration_pending SET attempts=attempts+1 WHERE token_hash=?", (token_hash,))
+                error = "Incorrect code. Please try again."
+                if row["attempts"] >= 4:
+                    error = "Too many incorrect codes. Please start registration again."
+                    conn.execute("DELETE FROM registration_pending WHERE token_hash=?", (token_hash,))
+        else:
+            conn.execute("DELETE FROM registration_pending WHERE token_hash=?", (token_hash,))
+        conn.commit()
+    finally:
+        conn.close()
+    return templates.TemplateResponse(request=request, name="register_verify.html", context={"request": request, "error": error}, status_code=400)
 
 
 @app.get("/login", response_class=HTMLResponse)

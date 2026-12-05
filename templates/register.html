@@ -17,6 +17,11 @@
     <label>Password</label>
     <input type="password" name="password" required minlength="8">
   </div>
+  <div>
+    <label for="registration-phone">Mobile phone</label>
+    <input id="registration-phone" type="tel" name="phone" autocomplete="tel" required>
+    <p>We will text you a code to confirm your number before creating your account.</p>
+  </div>
   <div class="registration-attestation">
     <strong>Private, non-commercial use only</strong>
     <p>This app cannot be used to organize commercial or for-profit games. Invitees must be people with whom you have a qualifying personal or family relationship.</p>
@@ -27,7 +32,7 @@
     <a href="https://laws-lois.justice.gc.ca/eng/regulations/SOR-2013-221/section-2.html" target="_blank" rel="noopener noreferrer">Review the Canadian personal and family relationship criteria</a>
   </div>
   <div>
-    <button class="btn" type="submit">Create Account</button>
+    <button class="btn" type="submit">Send Verification Code</button>
   </div>
 </form>
 <p>Already have an account? <a href="/login">Log in</a></p>
