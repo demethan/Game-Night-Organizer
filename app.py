@@ -493,6 +493,9 @@ def init_db():
     # Ensure optional admin fields exist
     cur.execute("PRAGMA table_info(users)")
     existing_cols = {row["name"] for row in cur.fetchall()}
+    for column in ("last_login_at", "last_used_at"):
+        if column not in existing_cols:
+            cur.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
     if "username" not in existing_cols:
         cur.execute("ALTER TABLE users ADD COLUMN username TEXT")
     if "is_admin" not in existing_cols:
@@ -894,6 +897,39 @@ def init_db():
     cur.execute("SELECT id FROM games WHERE host_code IS NULL OR host_code = ''")
     for row in cur.fetchall():
         cur.execute("UPDATE games SET host_code = ? WHERE id = ?", (generate_host_code(conn), row["id"]))
+    cur.executescript("""
+        CREATE TABLE IF NOT EXISTS game_management_history (
+            game_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            is_creator INTEGER NOT NULL,
+            game_created_at TEXT,
+            PRIMARY KEY (game_id, user_id)
+        );
+        INSERT INTO game_management_history
+        SELECT id, organizer_id, 1, created_at FROM games WHERE 1
+        ON CONFLICT(game_id, user_id) DO UPDATE SET is_creator=1;
+        INSERT OR IGNORE INTO game_management_history
+        SELECT g.id, co.user_id, 0, g.created_at FROM game_co_organizers co JOIN games g ON g.id=co.game_id;
+        CREATE TRIGGER IF NOT EXISTS admin_history_game_created AFTER INSERT ON games BEGIN
+            INSERT INTO game_management_history VALUES(NEW.id, NEW.organizer_id, 1, NEW.created_at)
+            ON CONFLICT(game_id,user_id) DO UPDATE SET is_creator=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS admin_history_coorganizer_added AFTER INSERT ON game_co_organizers BEGIN
+            INSERT OR IGNORE INTO game_management_history
+            SELECT id, NEW.user_id, 0, created_at FROM games WHERE id=NEW.game_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS admin_history_user_deleted AFTER DELETE ON users BEGIN
+            DELETE FROM game_management_history WHERE user_id=OLD.id;
+        END;
+    """)
+    # Creation audit records survive game deletion. Recover only explicit owner IDs.
+    for event in conn.execute("SELECT e.game_id, e.detail, e.created_at FROM game_event_log e WHERE e.message='Game created'"):
+        match = re.match(r"^organizer_id=(\d+);", event["detail"] or "")
+        if match:
+            conn.execute(
+                "INSERT OR IGNORE INTO game_management_history SELECT ?, id, 1, ? FROM users WHERE id=? AND created_at<=?",
+                (event["game_id"], event["created_at"], int(match.group(1)), event["created_at"]),
+            )
     conn.commit()
     backfill_game_invitee_links(conn)
     backfill_legacy_rsvp_identity(conn)
@@ -930,10 +966,23 @@ def current_user_is_admin(request: Request) -> bool:
 
 def require_login(request: Request) -> Optional[int]:
     user_id = current_user_id(request)
+    if user_id and not request.url.path.endswith("/snapshot"):
+        # Persist activity at most once every five minutes per account.
+        conn = get_db()
+        try:
+            conn.execute(
+                "UPDATE users SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)",
+                (_utc_now_iso(), int(user_id), _utc_minus_seconds_iso(300)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     return user_id
 
 
 def require_admin(request: Request) -> bool:
+    if current_user_is_admin(request):
+        require_login(request)
     return current_user_is_admin(request)
 
 
@@ -1927,6 +1976,13 @@ def otp_code_matches(stored: str, candidate: str) -> bool:
 
 
 def complete_login_session(request: Request, user_row) -> None:
+    conn = get_db()
+    try:
+        now = _utc_now_iso()
+        conn.execute("UPDATE users SET last_login_at = ?, last_used_at = ? WHERE id = ?", (now, now, int(user_row["id"])))
+        conn.commit()
+    finally:
+        conn.close()
     request.session["user_id"] = user_row["id"]
     request.session["is_admin"] = int(user_row["is_admin"] or 0)
     request.session["user_name"] = user_row["name"]
@@ -4100,23 +4156,61 @@ def profile_update(
     )
 
 
+def admin_user_rows(conn: sqlite3.Connection):
+    rows = conn.execute(
+        """
+        SELECT u.id, u.name, u.username, u.email, u.is_admin, u.is_disabled, u.mfa_enabled,
+          u.created_at, u.last_login_at, u.last_used_at,
+          (SELECT MAX(game_created_at) FROM game_management_history h WHERE h.user_id=u.id AND h.is_creator=1) AS last_game_created_at,
+          (SELECT COUNT(*) FROM game_management_history h WHERE h.user_id=u.id AND h.is_creator=1) AS created_count,
+          (SELECT COUNT(*) FROM game_management_history h WHERE h.user_id=u.id AND h.is_creator=0) AS coorganized_count,
+          (SELECT COUNT(*) FROM game_management_history h WHERE h.user_id=u.id) AS game_count,
+          (SELECT COUNT(*) FROM game_management_history h WHERE h.user_id=u.id AND NOT EXISTS
+            (SELECT 1 FROM games g WHERE g.id=h.game_id)) AS deleted_count,
+          (SELECT COUNT(*) FROM games g WHERE (g.organizer_id = u.id OR EXISTS
+            (SELECT 1 FROM game_co_organizers co WHERE co.game_id = g.id AND co.user_id = u.id))
+            AND COALESCE(g.is_cancelled, 0) = 1) AS cancelled_count,
+          (SELECT COUNT(*) FROM games g WHERE (g.organizer_id = u.id OR EXISTS
+            (SELECT 1 FROM game_co_organizers co WHERE co.game_id = g.id AND co.user_id = u.id))
+            AND COALESCE(g.is_cancelled, 0) = 0 AND g.game_date >= ?) AS upcoming_count
+        FROM users u ORDER BY u.created_at DESC, u.id DESC
+        """, (thunder_bay_now().date().isoformat(),)
+    ).fetchall()
+    result = []
+    for row in rows:
+        user = dict(row)
+        candidates = [(user['last_used_at'], 'Signed-in use'), (user['last_login_at'], 'Login'),
+                      (user['last_game_created_at'], 'Game created')]
+        recorded = [(value, source) for value, source in candidates if value]
+        user['last_known_activity'], user['activity_source'] = max(recorded, key=lambda item: item[0]) if recorded else (None, None)
+        user['recent_activity'] = bool(user['last_known_activity'] and user['last_known_activity'] >= _utc_minus_seconds_iso(30 * 86400))
+        result.append(user)
+    return sorted(result, key=lambda user: (user['last_known_activity'] or '', user['created_at'], user['id']), reverse=True)
+
+
+def admin_context(request: Request, users, success=None):
+    usage = request.query_params.get('usage', 'all')
+    counts = dict(total=len(users), recent=sum(u['recent_activity'] for u in users),
+                  unknown=sum(not u['last_known_activity'] for u in users))
+    counts['older'] = counts['total'] - counts['recent'] - counts['unknown']
+    if usage == 'recent':
+        users = [u for u in users if u['recent_activity']]
+    elif usage == 'older':
+        users = [u for u in users if u['last_known_activity'] and not u['recent_activity']]
+    elif usage == 'unknown':
+        users = [u for u in users if not u['last_known_activity']]
+    return dict(request=request, users=users, error=None, success=success, usage=usage, counts=counts)
+
+
 @app.get("/admin", response_class=HTMLResponse)
 def admin_dashboard(request: Request):
     if not require_admin(request):
         return RedirectResponse(url="/login", status_code=302)
     conn = get_db()
     cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT u.id, u.email, u.name, u.username, u.is_admin, u.is_disabled, u.mfa_enabled,
-               (SELECT COUNT(*) FROM games g WHERE g.organizer_id = u.id) AS game_count
-        FROM users u
-        ORDER BY u.created_at DESC
-        """
-    )
-    users = cur.fetchall()
+    users = admin_user_rows(conn)
     conn.close()
-    return templates.TemplateResponse("admin.html", {"request": request, "users": users, "error": None, "success": None})
+    return templates.TemplateResponse("admin.html", admin_context(request, users))
 
 
 @app.post("/admin/users/{user_id}/disable")
@@ -4160,19 +4254,11 @@ def admin_reset_user(request: Request, user_id: int, csrf_token: str = Form(...)
     cur.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id))
     conn.commit()
     # Re-render admin page with temp password
-    cur.execute(
-        """
-        SELECT u.id, u.email, u.name, u.username, u.is_admin, u.is_disabled, u.mfa_enabled,
-               (SELECT COUNT(*) FROM games g WHERE g.organizer_id = u.id) AS game_count
-        FROM users u
-        ORDER BY u.created_at DESC
-        """
-    )
-    users = cur.fetchall()
+    users = admin_user_rows(conn)
     conn.close()
     return templates.TemplateResponse(
         "admin.html",
-        {"request": request, "users": users, "error": None, "success": f"Temporary password: {new_password}"},
+        admin_context(request, users, success=f"Temporary password: {new_password}"),
     )
 
 

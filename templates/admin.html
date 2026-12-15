@@ -1,17 +1,42 @@
 {% extends "base.html" %}
+{% block app_class %}event-log-app{% endblock %}
 {% block content %}
 <h1>Admin</h1>
 <p>Manage users and their access.</p>
+<p><strong>{{ counts['total'] }} accounts</strong> · {{ counts['recent'] }} with activity in 30 days · {{ counts['older'] }} with older activity · {{ counts['unknown'] }} with no recorded activity.</p>
+<form method="get" class="row">
+  <label for="usage">Account activity</label>
+  <select id="usage" name="usage">
+    <option value="all" {% if usage == 'all' %}selected{% endif %}>All accounts — most recent activity first</option>
+    <option value="recent" {% if usage == 'recent' %}selected{% endif %}>Activity recorded within 30 days</option>
+    <option value="older" {% if usage == 'older' %}selected{% endif %}>Last recorded activity over 30 days ago</option>
+    <option value="unknown" {% if usage == 'unknown' %}selected{% endif %}>No activity recorded</option>
+  </select>
+  <button class="btn secondary" type="submit">Filter</button>
+</form>
+<p class="muted">Last known activity uses signed-in activity when available, otherwise the latest recorded game creation. Older or missing records do not prove an account is unused.</p>
+<p class="muted">Total managed counts known created and co-organized games once per user, including deleted games recorded in history. Older deleted games are included where recoverable; totals may be incomplete. Upcoming and cancelled count games still on the site.</p>
+<p class="muted">Activity times are shown in Thunder Bay time. Last used updates within five minutes of signed-in activity; background roster refreshes are excluded. Activity tracking starts with this update; older activity is not available.</p>
 {% if error %}<div class="error">{{ error }}</div>{% endif %}
 {% if success %}<div class="notice notice-strong">{{ success }}</div>{% endif %}
 
+<div class="event-log-table-wrap">
 <table class="table">
   <thead>
     <tr>
       <th>Name</th>
+      <th>Last known activity</th>
       <th>Username</th>
       <th>Email</th>
-      <th>Games</th>
+      <th>Total managed</th>
+      <th>Created</th>
+      <th>Co-organized</th>
+      <th>Upcoming</th>
+      <th>Cancelled</th>
+      <th>Deleted / removed</th>
+      <th>Joined</th>
+      <th>Last login</th>
+      <th>Last used</th>
       <th>MFA</th>
       <th>Status</th>
       <th>Actions</th>
@@ -21,9 +46,18 @@
   {% for u in users %}
     <tr>
       <td>{{ u['name'] }}</td>
+      <td>{% if u['last_known_activity'] %}{{ u['last_known_activity'] | fmt_ts }}<br><small>{{ u['activity_source'] }}</small>{% else %}No activity recorded{% endif %}</td>
       <td>{{ u['username'] or '-' }}</td>
       <td>{{ u['email'] }}</td>
       <td>{{ u['game_count'] }}</td>
+      <td>{{ u['created_count'] }}</td>
+      <td>{{ u['coorganized_count'] }}</td>
+      <td>{{ u['upcoming_count'] }}</td>
+      <td>{{ u['cancelled_count'] }}</td>
+      <td>{{ u['deleted_count'] }}</td>
+      <td>{{ u['created_at'] | fmt_ts }}</td>
+      <td>{{ u['last_login_at'] | fmt_ts if u['last_login_at'] else 'Not recorded' }}</td>
+      <td>{{ u['last_used_at'] | fmt_ts if u['last_used_at'] else 'Not recorded' }}</td>
       <td>{{ 'ON' if u['mfa_enabled'] else 'OFF' }}</td>
       <td>{{ 'Disabled' if u['is_disabled'] else 'Active' }}</td>
       <td>
@@ -55,6 +89,7 @@
   {% endfor %}
   </tbody>
 </table>
+</div>
 <script nonce="{{ csp_nonce(request) }}">
   (function() {
     const forms = document.querySelectorAll('form.confirm-delete-user');
