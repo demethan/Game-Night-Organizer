@@ -6,3 +6,4 @@ qrcode==7.4.2
 pywebpush==2.0.3
 
 itsdangerous==2.2.0
+webauthn==3.0.1

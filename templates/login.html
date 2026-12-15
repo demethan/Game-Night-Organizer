@@ -21,5 +21,10 @@
     <button class="btn" type="submit">Login</button>
   </div>
 </form>
+<div id="passkeys" data-token="{{ request.session.csrf_token }}" hidden>
+  <button type="button" class="btn" id="passkey-login">Sign in with a passkey</button>
+  <p role="status"></p>
+</div>
+<script defer src="/static/passkeys.js"></script>
 <p>New organizer? <a href="/register">Create an account</a></p>
 {% endblock %}

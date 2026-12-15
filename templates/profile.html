@@ -157,4 +157,23 @@ window.addEventListener('load', () => {
 });
 </script>
 {% endif %}
+<section class="card" id="passkeys" data-token="{{ request.session.csrf_token }}">
+  <h3>Passkeys</h3>
+  <p>Sign in with your face, fingerprint or device PIN instead of a password and authenticator code. You can still use your usual login.</p>
+  <form method="post" action="/passkeys/manage" autocomplete="off">
+    <p>Confirm your identity before adding or removing a passkey.</p>
+    <label>Current password <input type="password" name="password" autocomplete="current-password" required></label>
+    {% if user['mfa_enabled'] %}
+    <label>Authenticator code <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label>
+    {% endif %}
+    <p><label>New passkey name <input name="label" placeholder="e.g. Personal phone" maxlength="60"></label></p>
+    <button type="submit" class="btn" value="add" disabled>Add passkey</button>
+    {% for key in keys_for(user['id']) %}
+    <p><strong>{{ key.label }}</strong> · Added {{ key.created[:10] }} · Last used {{ key.last_used or 'Never' }}{% if key.last_used %} UTC{% endif %}
+      <button class="btn" type="submit" value="{{ key.id }}" disabled>Remove</button></p>
+    {% endfor %}
+  </form>
+  <p role="status"></p>
+</section>
+<script defer src="/static/passkeys.js"></script>
 {% endblock %}

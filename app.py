@@ -32,6 +32,7 @@ from py_vapid import Vapid01, sign as vapid_sign, b64urlencode as vapid_b64urlen
 from pywebpush import webpush, WebPushException
 import qrcode
 from qrcode.image.svg import SvgPathImage
+import passkeys
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from cryptography.hazmat.primitives import serialization
@@ -290,6 +291,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self.limits = {
             "/login": (10, 60),
+            "/passkeys/": (20, 60),
             "/register": (5, 60),
             "/g/": (30, 60),  # RSVP/standby
         }
@@ -478,6 +480,7 @@ def dedupe_standby_by_phone(conn: sqlite3.Connection) -> None:
 
 def init_db():
     conn = get_db()
+    passkeys.initialize(conn)
     cur = conn.cursor()
     cur.execute(
         """
@@ -4000,6 +4003,10 @@ def stats_view(request: Request):
     )
 
 
+passkeys.install(app, templates, get_db, configured_public_base_url, pwd_context,
+                 verify_totp_code, complete_login_session)
+
+
 @app.get("/profile", response_class=HTMLResponse)
 def profile_view(request: Request):
     user_id = require_login(request)
@@ -4252,6 +4259,7 @@ def admin_reset_user(request: Request, user_id: int, csrf_token: str = Form(...)
     conn = get_db()
     cur = conn.cursor()
     cur.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id))
+    passkeys.revoke_all(cur, user_id)
     conn.commit()
     # Re-render admin page with temp password
     users = admin_user_rows(conn)
@@ -4282,6 +4290,7 @@ def admin_delete_user(request: Request, user_id: int, csrf_token: str = Form(...
         cur.execute("DELETE FROM games WHERE id IN (%s)" % ",".join("?" * len(game_ids)), game_ids)
     cur.execute("DELETE FROM game_co_organizers WHERE user_id = ?", (user_id,))
     cur.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    passkeys.revoke_all(cur, user_id)
     conn.commit()
     conn.close()
     return RedirectResponse(url="/admin", status_code=302)
