@@ -5142,11 +5142,11 @@ def send_sms_invites_to_lists(
             return RedirectResponse(url="/dashboard", status_code=302)
         if int(game["is_cancelled"] or 0) == 1:
             return RedirectResponse(url=f"/games/{game_id}?error=Cannot%20send%20SMS%20for%20a%20cancelled%20game", status_code=302)
-        recipients = invitee_list_recipients(conn, int(game["organizer_id"]), [int(v) for v in list_ids])
+        recipients = invitee_list_recipients(conn, int(user_id), [int(v) for v in list_ids])
         if invite_phone:
             contact = conn.execute(
                 "SELECT name, phone FROM organizer_invitees WHERE organizer_id = ? AND phone = ?",
-                (int(game["organizer_id"]), invite_phone),
+                (int(user_id), invite_phone),
             ).fetchone()
             if not contact:
                 return RedirectResponse(url=f"/games/{game_id}?error=Contact%20not%20found", status_code=302)
@@ -5261,10 +5261,10 @@ def view_game(request: Request, game_id: int):
         ORDER BY LOWER(name) ASC, datetime(last_seen_at) DESC
         LIMIT 300
         """,
-        (int(game["organizer_id"]),),
+        (int(user_id),),
     )
     invitee_directory = cur.fetchall()
-    invitee_lists = organizer_invitee_lists_with_members(conn, int(game["organizer_id"]))
+    invitee_lists = organizer_invitee_lists_with_members(conn, int(user_id))
 
     in_count = count_in(conn, game_id)
     host_name = game_host_name(conn, int(game["id"]), game["organizer_name"] if "organizer_name" in game.keys() else None)
